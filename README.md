@@ -122,7 +122,7 @@ for As_1e9=2.1, ns=0.966, H0=61, Ωb=0.048, Ωm=0.22, w0=−1.7 and wa=1.28.
 The bundle metadata gives marginal scaler limits. Joint training samples
 were unavailable for that point.
 
-In the DES Cluster 4x2pt+counts test at fixed mass, H0=69 and Omega_m of
+In the DES Cluster ΛCDM 4x2pt+counts test at fixed mass, H0=69 and Omega_m of
 0.30, 0.25 and 0.40, replacing cold power by total power gave direct-vector
 covariance distances 3.17, 1.73 and 8.37. A constant `(1-f_nu)^-2` correction
 gave 0.00770, 0.00418 and 0.0276. This scale-dependent ratio gave 0.0000216,
@@ -130,6 +130,17 @@ gave 0.00770, 0.00418 and 0.0276. This scale-dependent ratio gave 0.0000216,
 sampled k=0.0001--10 1/Mpc and z=0--2 grid. These tests isolate the field
 conversion using CAMB total power; the neural-network error is additional.
 They establish neither a whole-prior bound nor validity for varying mass.
+
+The DES Cluster CPL 4×2pt+N follow-up replayed the largest discrepancy in
+each E5 sample (zero-based broad row 40 and focused row 13). It kept the
+CAMB background and total linear and nonlinear spectra, the nuisance
+values, mask and covariance fixed. Only the cold input changed, to CAMB
+linear total power times the deployed cold-to-total ratio. The resulting
+direct-vector covariance distances were 0.002651 for the broad point and
+0.00001298 for the focused point. The corresponding full emulator
+distances were 90,310.44 and 122.72. Decomposing the full distance requires
+the covariance cross term between the cold-only and remaining prediction
+differences. This check covers the two selected CPL points.
 
 The cold grid is stored in the current Cobaya state. Requesting it clears
 older states; total and cold interpolation caches have distinct field keys.
