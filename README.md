@@ -86,13 +86,11 @@ cold_neutrino_species: 3
 ```
 
 Choose the number of equal-mass neutrino species to match the physical
-calculation. DES Cluster's current CAMB example uses one, while the DES
-3PCF example uses three. Keep the mass at the trained value, 0.06 eV for the
-current seven-input bundle. This option supplies **linear** cold power for
-flat LCDM with standard thermal neutrinos, N_eff=3.046 and T_CMB=2.7255 K.
-It refuses dynamical-dark-energy cold requests; total-matter calculations
-retain their existing model support. It does not supply nonlinear cold
-power or a cold--total cross spectrum.
+calculation. The current DES Cluster and DES 3PCF comparison benchmarks
+use one massive species with total mass 0.06 eV, the fixed mass of the
+seven-input bundle. This option supplies **linear** cold power for flat
+LCDM and CPL with standard thermal neutrinos, N_eff=3.046 and T_CMB=2.7255 K.
+The supplied pair is the linear cold auto-spectrum only.
 
 The approximation is
 
@@ -106,6 +104,23 @@ and equations 12--14 of [their paper](https://arxiv.org/abs/astro-ph/9710252).
 A massless transfer function in the numerator would target a different
 physical spectrum. The finite-time fit also has a small residual from
 unity at very small k; no extra normalization is imposed here.
+
+For CPL, multiply the equality-normalized EH growth by
+`sqrt(P_lin,CPL(k,z) / P_lin,LCDM(k,z))` at the same redshift and at Cocoa's
+growth scale of 0.05 Mpc⁻¹. The matched LCDM spectrum keeps the other
+cosmological parameters fixed. Both spectra use the selected linear
+source, including the CAMB diagnostic route. At LCDM and at zero neutrino
+mass the conversion needs no extra spectrum.
+
+In the seven-cosmology spectrum pilot with one massive species at
+0.06 eV, the isolated cold/total ratio residual reached 0.1182% over
+z=0–4 and 0.4524% over z=0–50 for k=0.0001–10 Mpc⁻¹. These bounds
+describe the pilot points. The comparison used CAMB total power to
+isolate the field conversion. The linear NPCE loaded with the Mead2020
+bundle gave $P_{\rm pred}/P_{\rm CAMB}=5.5553$ at z=0 and k=10 Mpc⁻¹
+for As_1e9=2.1, ns=0.966, H0=61, Ωb=0.048, Ωm=0.22, w0=−1.7 and wa=1.28.
+The bundle metadata gives marginal scaler limits. Joint training samples
+were unavailable for that point.
 
 In the DES Cluster 4x2pt+counts test at fixed mass, H0=69 and Omega_m of
 0.30, 0.25 and 0.40, replacing cold power by total power gave direct-vector

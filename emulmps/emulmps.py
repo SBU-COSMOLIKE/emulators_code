@@ -330,8 +330,9 @@ class emulmps(Theory):
 
     cold_power : null or 'eisenstein_hu'
         Opt in to approximate linear delta_nonu power, using the squared
-        cold/total transfer ratio at the same neutrino mass. Supported here
-        for flat LCDM, standard thermal neutrinos and T_CMB=2.7255 K.
+        cold/total transfer ratio at the same neutrino mass. For flat CPL,
+        rescale the flat LCDM growth using matched linear spectra at
+        k = 0.05 1/Mpc. Assumes standard thermal neutrinos and T_CMB=2.7255 K.
         Nonlinear cold power and mixed-field cross power are not supplied.
     cold_neutrino_species : int, default 3
         Number (1, 2 or 3) of equal-mass species in that ratio. Match the
@@ -622,7 +623,7 @@ class emulmps(Theory):
                     self.log.info("Linear delta_nonu uses the Eisenstein-Hu cold/total ratio.")
                 self._need_cold_power = True
 
-    def _cold_power_ratio(self, k, z, parameters):
+    def _cold_power_ratio(self, k, z, parameters, growth_rescaling=None):
         """Return the linear cold/total power ratio at the SAME neutrino mass.
 
         Eisenstein & Hu, astro-ph/9710252, equations 12--14 and power.c:
@@ -632,16 +633,12 @@ class emulmps(Theory):
         the remaining ratio converts transfer amplitudes to power.
 
         k is physical 1/Mpc, z is redshift, and parameters is the ordinary
-        nine-entry emulator input. The original growth fit assumes flat
-        LCDM here; applying it to dynamical dark energy would need a
-        separate validation. This is a linear-field approximation, not a
-        prescription for nonlinear cold power or cold--neutrino cross power.
+        nine-entry emulator input. For CPL, growth_rescaling multiplies
+        the original equality-normalized LCDM growth at each redshift.
+        This approximation supplies only the linear cold field.
         """
         h = parameters[2] / 100.0
         omega_m = parameters[4]
-        if parameters[5] != -1.0 or parameters[6] != 0.0:
-            raise LoggedError(self.log,
-                "Eisenstein-Hu cold power is validated here for flat LCDM only.")
         # Same standard thermal-neutrino density convention as Cocoa's
         # CAMB parameter blocks: T_CMB=2.7255 K and N_eff=3.046.
         omega_nu_h2 = parameters[8] * (3.046 / 3.0)**0.75 / 94.0708
@@ -659,6 +656,10 @@ class emulmps(Theory):
             matter_z**(4 / 7) - lambda_z
             + (1 + matter_z / 2) * (1 + lambda_z / 70)
         )
+        if parameters[5] != -1.0 or parameters[6] != 0.0:
+            if growth_rescaling is None:
+                raise LoggedError(self.log, "CPL cold power requires matched LCDM growth.")
+            growth *= growth_rescaling
         exponent = (5 - np.sqrt(1 + 24 * (1 - fraction))) / 4
         q = k * theta**2 / (omega_m * h**2)
         free_streaming = (
@@ -794,7 +795,45 @@ class emulmps(Theory):
             }
 
             if self._need_cold_power:
-                ratio = self._cold_power_ratio(k_mpc, z_array, emul_params)
+                growth_rescaling = None
+                if emul_params[8] > 0.0 and emul_params[5:7] != [-1.0, 0.0]:
+                    if self.lin_source == 'camb':
+                        anchor_params = dict(params)
+                        for name, value in (('w', -1.0), ('w0', -1.0), ('wa', 0.0)):
+                            if name in self.param_order:
+                                anchor_params[name] = value
+                        anchor = self._camb_lin_and_boost(anchor_params, k_mpc, z_array)
+                        if anchor is None:
+                            return False
+                        p_cpl, p_lcdm = Pk_lin_camb, anchor[0]
+                    else:
+                        anchor_params = emul_params.copy()
+                        anchor_params[5:7] = [-1.0, 0.0]
+                        _, _, p_lcdm = self._emulator.get_pks(
+                            anchor_params, use_syren=self.use_syren,
+                        )
+                        if k_keep is not None:
+                            p_lcdm = p_lcdm[:, k_keep]
+                        p_cpl = Pk_lin_mpc
+
+                    # Keep the EH equality normalization through the LCDM
+                    # anchor. The same-z ratio retains the change in absolute
+                    # growth, which normalizing each spectrum at z=0 erases.
+                    # Use Cocoa's subhorizon k in physical 1/Mpc.
+                    log_power = []
+                    for spectrum in (p_cpl, p_lcdm):
+                        if not np.all(np.isfinite(spectrum) & (spectrum > 0)):
+                            self.log.debug("Invalid linear growth spectrum at params=%s.", params)
+                            return False
+                        interpolator = PowerSpectrumInterpolator(
+                            z_array, k_mpc, np.log(spectrum.astype(np.float64)), logP=True,
+                        )
+                        log_power.append(interpolator.logP(z_array, 0.05))
+                    growth_rescaling = np.exp(0.5 * (log_power[0] - log_power[1]))
+                    if not np.all(np.isfinite(growth_rescaling) & (growth_rescaling > 0)):
+                        self.log.debug("Invalid CPL growth rescaling at params=%s.", params)
+                        return False
+                ratio = self._cold_power_ratio(k_mpc, z_array, emul_params, growth_rescaling)
                 state[("Pk_grid", False, "delta_nonu", "delta_nonu")] = (
                     k_mpc, z_array, Pk_lin_mpc * ratio
                 )
