@@ -65,6 +65,49 @@ def _warn(msg: str) -> None:
 def _is_npce(model_type: Optional[str]) -> bool:
     """Bundle model_type can be 'mlp', 'npce', 'npce_single_z', ... — match on substring."""
     return model_type is not None and "npce" in model_type
+
+
+def _float32_dtypes(config):
+    """Return a copy of a Keras model config with every dtype set to float32."""
+    if isinstance(config, dict):
+        out = {}
+        for key, value in config.items():
+            if key == "dtype":
+                if isinstance(value, dict):
+                    out[key] = {"module": "keras", "class_name": "DTypePolicy",
+                                "config": {"name": "float32"}, "registered_name": None}
+                else:
+                    out[key] = "float32"
+            else:
+                out[key] = _float32_dtypes(value)
+        return out
+    if isinstance(config, list):
+        return [_float32_dtypes(value) for value in config]
+    return config
+
+
+def _as_float32(model):
+    """Return the network evaluated in float32.
+
+    A network saved with a mixed-precision policy (mixed_bfloat16) casts
+    its inputs and computes every layer in bfloat16 at inference. That
+    resolves only ~0.4% relative changes, so the output is piecewise
+    constant in the cosmological parameters and a likelihood built on it
+    is a staircase. The weights themselves are stored in float32, so the
+    same architecture rebuilt with float32 dtypes and the copied weights
+    is the full-precision network. A float32 model is returned unchanged.
+    """
+    policies = set()
+    for layer in model.layers:
+        policy = getattr(layer, "dtype_policy", None)
+        policies.add(str(getattr(policy, "compute_dtype", "float32")))
+    if policies <= {"float32"}:
+        return model
+    config = _float32_dtypes(model.get_config())
+    rebuilt = model.__class__.from_config(
+        config, custom_objects={"CustomActivationLayer": CustomActivationLayer})
+    rebuilt.set_weights(model.get_weights())
+    return rebuilt
  
  
 # --- Path Management ---
@@ -198,6 +241,7 @@ class PkEmulator:
                 custom_objects={"CustomActivationLayer": CustomActivationLayer},
                 compile=False,
             )
+            self.model = _as_float32(self.model)
  
             # Model type: bundle > input-shape inference > argument
             bundle_model_type = _bundle.get("model_type", None)
@@ -304,6 +348,7 @@ class PkEmulator:
             custom_objects={"CustomActivationLayer": CustomActivationLayer},
             compile=False,
         )
+        self._nl_model = _as_float32(self._nl_model)
  
         # Model type: bundle > input-shape inference (of the NL model) > argument
         nl_bundle_model_type = nl_bundle.get("model_type", None)
