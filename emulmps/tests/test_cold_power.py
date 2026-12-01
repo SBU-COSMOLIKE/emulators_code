@@ -197,6 +197,7 @@ def test_cpl_camb_linear_source_uses_camb_anchor():
     theory.use_syren = False
     theory.stop_at_error = True
     theory._emulator = TestLinearGrid()
+    theory._sigma8_pools = {}
     theory.camb_calls = []
     point = dict(As_1e9=2.1, ns=0.966, H0=69.0, omegab=0.048, omegam=0.3,
                  w0=-0.9, wa=0.2, omegabh2=0.0228, omegach2=0.1194)

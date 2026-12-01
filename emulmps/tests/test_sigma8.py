@@ -47,6 +47,7 @@ def test_calculate_passes_current_hubble_parameter():
     theory.use_syren = False
     theory._use_camb = False
     theory._need_cold_power = False
+    theory._sigma8_pools = {}
     theory.output_params = ["sigma8"]
     theory.stop_at_error = True
     values = []

@@ -51,8 +51,11 @@ with _mute_stderr_fd():
         pass
         
 import numpy as np
-from scipy.interpolate import RectBivariateSpline
+import scipy.fft
+from scipy.interpolate import CubicSpline, RectBivariateSpline
+from scipy.special import loggamma
 from cobaya.theory import Theory
+from cobaya.tools import Pool1D
 from typing import Mapping, Tuple, Optional
 from cobaya.typing import empty_dict, InfoDict
 from cobaya.log import LoggedError, get_logger
@@ -264,6 +267,342 @@ class PowerSpectrumInterpolator(RectBivariateSpline):
         return super().__call__(*args, **kwargs)
 
 
+# ---------------------------------------------------------------------------
+# sigma8(z) by FFTLog, following sigma2_fields_build in cosmolike's cosmo3D.c
+# ---------------------------------------------------------------------------
+#
+# sigma8(z) is the root-mean-square linear density contrast in a uniform
+# sphere of radius R = 8 Mpc/h. sigma8_z uses TOTAL matter (cold dark
+# matter, baryons and massive neutrinos: the field of the linear Pk_grid);
+# sigma8_cb_z uses the cold (cdm + baryon) field of the delta_nonu grid:
+#
+#   sigma^2(R, z) = integral dlnk Delta^2(k, z) W(kR)^2,
+#   Delta^2(k, z) = k^3 P_lin(k, z) / (2 pi^2),
+#   W(x)          = 3 (sin x - x cos x) / x^3.
+#
+# Delta^2 is the variance per logarithmic interval in k. Both Delta^2 and
+# kR are unit free, so the calculation stays in the block's own units (k in
+# 1/Mpc, R in Mpc) and evaluates the result at R = 8/h Mpc. The FFT kernel
+# then depends only on the emulator k grid and is built once.
+#
+# FFTLog replaces one oscillatory integral per radius by two FFTs per
+# redshift that give sigma^2 at many radii at once. Put u = ln k and divide
+# Delta^2 by k^b (b = FFTLOG_BIAS, a numerical weight, not a galaxy bias).
+# On the uniform u grid the FFT writes g(u) = k^-b Delta^2 as a sum of modes
+# exp(i eta u), so Delta^2 is a sum of powers k^s with s = b + i eta. Each
+# power integrates in closed form (x = kR):
+#
+#   integral dlnk k^s W(kR)^2 = R^-s Mellin(s),
+#
+#                    (9 pi/2) Gamma(4-s) Gamma(s/2)
+#   Mellin(s) = ---------------------------------------- ,  0 < Re(s) < 4.
+#               2^(4-s) Gamma((5-s)/2)^2 Gamma(4-s/2)
+#
+# Multiplying each FFT coefficient by Mellin(s) and summing the modes with
+# an inverse FFT gives sigma^2 on a grid uniform in ln R with the spacing of
+# the ln k grid. A cubic spline in ln R then gives the value at R = 8/h Mpc.
+# The cosmo3D.c comments derive the same steps at more length.
+
+# Power of k divided out before the FFT and restored analytically. The value
+# 0.8 is cosmolike's: a larger value amplifies roundoff at small R, a smaller
+# one leaves more power in the periodic images of the finite FFT interval.
+FFTLOG_BIAS = 0.8
+
+# k range (1/Mpc) of the power-law continuation of P_lin beyond the emulator
+# grid, the numbers cosmolike uses in h/Mpc. The continuation keeps the
+# tails, which the FFT would otherwise cut abruptly at the grid ends.
+FFTLOG_KMIN = 1.0e-7
+FFTLOG_KMAX = 1.0e25
+
+# Radii (Mpc) where sigma(R) is kept. 8/h Mpc lies inside for 0.08 < h < 8.
+# PADDING extra nodes on each side keep the natural-spline boundary (zero
+# curvature, which the physical sigma^2 need not have) away from 8/h Mpc.
+FFTLOG_RMIN = 1.0
+FFTLOG_RMAX = 100.0
+FFTLOG_PADDING = 16
+
+
+def _fftlog_size(length):
+    """Return the smallest even length >= length made of factors 2, 3, 5, 7.
+
+    FFTs are fastest when the length splits into small prime factors, as in
+    cosmolike's sigma2_fft_size. Zeros fill the added entries; they lie after
+    the high-k continuation and add no power.
+
+    Arguments:
+      length = number of samples of the continued spectrum, at least 2
+
+    Returns:
+      int, the transform length
+    """
+    if length % 2 != 0:
+        length = length + 1
+    while True:
+        remaining = length
+        for prime in (2, 3, 5, 7):
+            while remaining % prime == 0:
+                remaining = remaining // prime
+        if remaining == 1:
+            return length
+        length = length + 2
+
+
+def _ln_tophat_mellin(s):
+    """Return ln Mellin(s) of the squared top-hat window (complex s allowed).
+
+    loggamma returns the complex logarithm of Gamma, so the products and
+    ratios of very large Gamma values become sums. Valid for 0 < Re(s) < 4.
+
+    Arguments:
+      s = complex or real numpy array, the power of k of one mode
+
+    Returns:
+      complex array of ln Mellin(s)
+    """
+    return (np.log(4.5 * np.pi)
+            + loggamma(4.0 - s)
+            + loggamma(s / 2.0)
+            - (4.0 - s) * np.log(2.0)
+            - 2.0 * loggamma((5.0 - s) / 2.0)
+            - loggamma(4.0 - s / 2.0))
+
+
+def _fftlog_tophat_plan(k_mpc):
+    """Build the cosmology-independent part of the sigma(R) FFTLog.
+
+    Everything here depends only on the k grid: the continued k range, the
+    transform length, the Mellin kernel and the ln R output grid. cosmolike
+    caches the same quantities (and its FFTW plans) in sigma_fields_; the
+    block keeps the returned dictionary and rebuilds it only if the k grid
+    changes.
+
+    The kernel also carries the phase exp(-i eta (lnk_in + lnR_0)): the FFT
+    coefficients refer to samples starting at lnk_in, the output grid starts
+    at lnR_0. As in cosmo3D.c it is conjugated, so that a standard inverse
+    real FFT of conj(coefficients) * kernel returns R^b sigma^2. The top 25%
+    of the frequencies are tapered smoothly to zero to damp the ringing from
+    the jump between the two ends of the periodic interval.
+
+    Arguments:
+      k_mpc = increasing k grid in 1/Mpc, uniform in ln k
+
+    Returns:
+      dict with the grid geometry, the kernel and the ln R grid (Mpc)
+
+    Raises:
+      ValueError if the grid is not uniform in ln k
+    """
+    lnk_grid = np.log(np.asarray(k_mpc, dtype=np.float64))
+    nk = lnk_grid.size
+    dlnk = (lnk_grid[-1] - lnk_grid[0]) / (nk - 1)
+    uniform = np.allclose(np.diff(lnk_grid), dlnk, rtol=1e-6, atol=0.0)
+    if nk < 4 or not dlnk > 0.0 or not uniform:
+        raise ValueError(
+            "sigma8_z needs an increasing k grid uniform in ln k with at least "
+            f"4 nodes (got {nk} nodes); the FFTLog samples ln k uniformly.")
+
+    # Integer offsets of the continued grid relative to the first emulator k.
+    # first is negative: the continuation starts below the emulator grid.
+    first = int(np.floor((np.log(FFTLOG_KMIN) - lnk_grid[0]) / dlnk))
+    last = int(np.ceil((np.log(FFTLOG_KMAX) - lnk_grid[0]) / dlnk))
+    ninput = last - first + 1
+    nfft = _fftlog_size(ninput)
+
+    # source = index of each continued node on the emulator grid (it can be
+    # negative or >= nk); bracket = the emulator interval used to continue
+    # ln P linearly in ln k there, the first or last one outside the grid.
+    source = np.arange(ninput) + first
+    bracket = np.clip(source, 0, nk - 2)
+    lnk_in = lnk_grid[0] + first * dlnk
+    lnk = lnk_in + np.arange(ninput) * dlnk
+
+    # Output grid: uniform in ln R with the spacing of ln k (FFT conjugate).
+    lnR0 = np.log(FFTLOG_RMIN) - FFTLOG_PADDING * dlnk
+    nradial = int(np.ceil(np.log(FFTLOG_RMAX / FFTLOG_RMIN) / dlnk))
+    nradial = nradial + 2 * FFTLOG_PADDING + 1
+    lnR = lnR0 + np.arange(nradial) * dlnk
+
+    # Mode m of the real FFT has frequency eta_m = 2 pi m / (nfft dlnk).
+    mode = np.arange(nfft // 2 + 1)
+    eta = 2.0 * np.pi * mode / (nfft * dlnk)
+    ln_mellin = _ln_tophat_mellin(FFTLOG_BIAS + 1j * eta)
+
+    # Taper t - sin(2 pi t)/(2 pi) joins 0 (Nyquist) and 1 with zero slope.
+    fraction = 2.0 * mode / nfft
+    window = np.ones(mode.size)
+    high = fraction > 0.75
+    taper = (1.0 - fraction[high]) / 0.25
+    window[high] = taper - np.sin(2.0 * np.pi * taper) / (2.0 * np.pi)
+
+    kernel = np.conj(np.exp(ln_mellin - 1j * eta * (lnk_in + lnR0))) * window
+
+    return {
+        'k': np.array(k_mpc, dtype=np.float64),
+        'nk': nk,
+        'lnk0': lnk_grid[0],
+        'dlnk': dlnk,
+        'ninput': ninput,
+        'nfft': nfft,
+        'source': source,
+        'bracket': bracket,
+        'lnk': lnk,
+        'lnR': lnR,
+        'kernel': kernel,
+    }
+
+
+def _fftlog_tophat_sigma2(log_power, plan, workers=1):
+    """Return the top-hat variance sigma^2(R) for each row of ln P_lin.
+
+    One row per redshift, all rows transformed together: scipy.fft runs the
+    rows of one call on `workers` threads, each row one forward and one
+    inverse real FFT, the threading cosmolike does with OpenMP over its a
+    rows. Each row is transformed on its own, so the result does not depend
+    on the number of threads.
+
+    Steps per row, as in cosmo3D.c: continue ln P linearly in ln k (a power
+    law) over [FFTLOG_KMIN, FFTLOG_KMAX]; form g = k^-b Delta^2; FFT; multiply
+    by the kernel; inverse FFT; multiply by R^-b.
+
+    Growing endpoint power laws. The FFT treats g as periodic. If the slope
+    s = dln Delta^2/dln k at an end makes g grow towards that end (s < b at
+    low k, s >= b at high k), its periodic image spoils the result. Then, as
+    in cosmolike, that power law A k^s is subtracted from g at all k and its
+    exact integral A R^-s Mellin(s) is added back. Linear-theory spectra
+    (s near 4 at low k, near 0 at high k) never need this; a test power law
+    P ~ k^-2 does.
+
+    Arguments:
+      log_power = (nrows, nk) array of ln P_lin, P in Mpc^3, on plan['k']
+      plan      = dictionary returned by _fftlog_tophat_plan
+      workers   = number of threads scipy.fft may use
+
+    Returns:
+      (nrows, nradial) array of sigma^2 on the ln R grid plan['lnR']
+
+    Raises:
+      ValueError if an endpoint slope that needs the analytic tail lies
+      outside 0 < s < 4, where the top-hat variance diverges
+    """
+    nk = plan['nk']
+    dlnk = plan['dlnk']
+    source = plan['source']
+    bracket = plan['bracket']
+    lnk = plan['lnk']
+    ninput = plan['ninput']
+    nrows = log_power.shape[0]
+    log_two_pi2 = np.log(2.0 * np.pi**2)
+
+    # Continue ln P linearly in ln k from the bracketing emulator interval;
+    # inside the grid (source = bracket) this returns the node values.
+    left = log_power[:, bracket]
+    right = log_power[:, bracket + 1]
+    log_power_ext = left + (source - bracket) * (right - left)
+
+    # ln g = ln (k^-b Delta^2), rows x continued nodes; zeros pad to nfft.
+    log_g = log_power_ext + (3.0 - FFTLOG_BIAS) * lnk - log_two_pi2
+    g = np.zeros((nrows, plan['nfft']))
+    g[:, :ninput] = np.exp(log_g)
+
+    # Endpoint slopes of Delta^2 and which tails grow after the k^-b weight.
+    lnk_end = np.array([plan['lnk0'], plan['lnk0'] + (nk - 1) * dlnk])
+    slope = np.empty((nrows, 2))
+    slope[:, 0] = 3.0 + (log_power[:, 1] - log_power[:, 0]) / dlnk
+    slope[:, 1] = 3.0 + (log_power[:, -1] - log_power[:, -2]) / dlnk
+    ln_delta_end = np.empty((nrows, 2))
+    ln_delta_end[:, 0] = log_power[:, 0] + 3.0 * lnk_end[0] - log_two_pi2
+    ln_delta_end[:, 1] = log_power[:, -1] + 3.0 * lnk_end[1] - log_two_pi2
+    use_tail = np.empty((nrows, 2), dtype=bool)
+    use_tail[:, 0] = slope[:, 0] < FFTLOG_BIAS - 1e-10
+    use_tail[:, 1] = slope[:, 1] >= FFTLOG_BIAS - 1e-10
+    tail_rows = np.flatnonzero(use_tail[:, 0] | use_tail[:, 1])
+
+    # Rare path (never for linear-theory spectra), so a loop over rows.
+    for row in tail_rows:
+        for end in range(2):
+            if use_tail[row, end] and not 0.0 < slope[row, end] < 4.0:
+                raise ValueError(
+                    f"sigma8_z: endpoint slope dln Delta^2/dln k = "
+                    f"{slope[row, end]:.4g} at the {('low', 'high')[end]}-k end; "
+                    "the top-hat variance needs 0 < slope < 4.")
+        # ln of each endpoint power law times k^-b, at every continued node
+        log_tail = np.empty((2, ninput))
+        for end in range(2):
+            log_tail[end] = (ln_delta_end[row, end]
+                             + slope[row, end] * (lnk - lnk_end[end])
+                             - FFTLOG_BIAS * lnk)
+        # primary = the tail subtracted as g - tail = -g expm1(ln tail - ln g),
+        # accurate where the two nearly cancel; beyond its own end g equals
+        # that tail by construction and the difference is exactly zero
+        primary = np.zeros(ninput, dtype=int)
+        if not use_tail[row, 0]:
+            primary[:] = 1
+        if use_tail[row, 1]:
+            primary[source >= nk - 1] = 1
+        continued = (((primary == 0) & (source <= 0))
+                     | ((primary == 1) & (source >= nk - 1)))
+        log_primary = np.where(primary == 0, log_tail[0], log_tail[1])
+        residual = -np.exp(log_g[row]) * np.expm1(log_primary - log_g[row])
+        residual[continued] = 0.0
+        # the other tail, if it is used too, is subtracted directly
+        other = 1 - primary
+        log_other = np.where(other == 0, log_tail[0], log_tail[1])
+        other_used = use_tail[row, other]
+        residual[other_used] -= np.exp(log_other[other_used])
+        g[row, :ninput] = residual
+
+    # One forward and one inverse real FFT per row (axis 1 = ln k samples).
+    coeffs = scipy.fft.rfft(g, axis=1, workers=workers)
+    product = np.conj(coeffs) * plan['kernel']
+    radial = scipy.fft.irfft(product, n=plan['nfft'], axis=1, workers=workers)
+
+    # irfft already divides by nfft; restore R^-b.
+    lnR = plan['lnR']
+    sigma2 = radial[:, :lnR.size] * np.exp(-FFTLOG_BIAS * lnR)
+
+    # Add back the exact integral A R^-s Mellin(s) of each subtracted tail,
+    # with A = Delta^2(k_end) / k_end^s.
+    for row in tail_rows:
+        for end in range(2):
+            if use_tail[row, end]:
+                s = slope[row, end]
+                ln_mellin = _ln_tophat_mellin(s).real
+                sigma2[row] += np.exp(ln_delta_end[row, end] + ln_mellin
+                                      - s * lnk_end[end] - s * lnR)
+    return sigma2
+
+
+def _fftlog_tophat_sigma(log_power, plan, radius, workers=1):
+    """Return sigma(R) at one radius for each row of ln P_lin.
+
+    sigma^2 comes from _fftlog_tophat_sigma2 on the ln R grid; a natural
+    cubic spline of ln sigma^2 in ln R (smooth, slowly varying) gives the
+    value at the requested radius, as cosmolike splines its table.
+
+    Arguments:
+      log_power = (nrows, nk) array of ln P_lin, P in Mpc^3, on plan['k']
+      plan      = dictionary returned by _fftlog_tophat_plan
+      radius    = smoothing radius in Mpc (8/h for sigma8)
+      workers   = number of threads scipy.fft may use
+
+    Returns:
+      (nrows,) array of sigma(radius)
+
+    Raises:
+      ValueError if radius is outside [FFTLOG_RMIN, FFTLOG_RMAX] or a
+      variance is not positive
+    """
+    if not FFTLOG_RMIN <= radius <= FFTLOG_RMAX:
+        raise ValueError(
+            f"sigma8_z: radius {radius:.4g} Mpc is outside the FFTLog output "
+            f"range [{FFTLOG_RMIN}, {FFTLOG_RMAX}] Mpc (sigma8 uses 8/h Mpc).")
+    sigma2 = _fftlog_tophat_sigma2(log_power, plan, workers=workers)
+    if not np.all(sigma2 > 0.0):
+        raise ValueError("sigma8_z: the FFTLog returned a non-positive variance.")
+    spline = CubicSpline(plan['lnR'], np.log(sigma2), axis=1, bc_type='natural')
+    return np.sqrt(np.exp(spline(np.log(radius))))
+
+
 class emulmps(Theory):
     """
     Fast Matter Power Spectrum Emulator Theory Code.
@@ -338,6 +677,13 @@ class emulmps(Theory):
         Number (1, 2 or 3) of equal-mass species in that ratio. Match the
         physical convention of the requested calculation and training data.
 
+    sigma8 products (no extra_args; computed only when a component requests
+    them, as {"sigma8_z": {"z": [...]}} like CAMB's)
+    ------------------------------------------------------------------------
+    sigma8_z    : linear total-matter sigma8 at the requested z, by FFTLog on
+                  the emulated linear P(k, z) (get_sigma8_z).
+    sigma8_cb_z : the same for the cold field; needs cold_power (get_sigma8_cb_z).
+
     Hybrid CAMB / emulator test mode
     --------------------------------
     lin_source : 'emul' (default) or 'camb'
@@ -395,6 +741,13 @@ class emulmps(Theory):
         if self.cold_neutrino_species not in (1, 2, 3):
             raise LoggedError(self.log, "cold_neutrino_species must be 1, 2 or 3.")
         self._need_cold_power = False
+        # sigma8 products requested through must_provide: {product name: Pool1D
+        # of redshifts}. Empty = nothing requested and nothing computed.
+        # sigma8_z uses the total-matter grid, sigma8_cb_z the cold grid.
+        self._sigma8_pools = {}
+        self._fftlog_plan = None
+        # Threads for the batched FFTs of sigma8_z (one row per redshift).
+        self._fft_workers = max(1, int(os.environ.get('OMP_NUM_THREADS', '1')))
         # False = use the emulators.  True bypasses both networks (debug only).
         self.use_syren         = bool(self.extra_args.get('use_syren', False))
         self.nonlinear_method  = self.extra_args.get('nonlinear_method', 'halofit+')
@@ -623,6 +976,32 @@ class emulmps(Theory):
                     self.log.info("Linear delta_nonu uses the Eisenstein-Hu cold/total ratio.")
                 self._need_cold_power = True
 
+        # sigma8 at the requested redshifts, the CAMB convention
+        # {"sigma8_z": {"z": [...]}}. The redshifts of all requesters are
+        # merged in one Pool1D (sorted, unique) per product, as CAMB does.
+        for product in ('sigma8_z', 'sigma8_cb_z'):
+            if product not in requirements:
+                continue
+            options = requirements[product] or {}
+            if 'z' not in options:
+                raise LoggedError(self.log, f"{product} needs {{'z': [...]}}.")
+            z = np.atleast_1d(np.asarray(options['z'], dtype=np.float64))
+            z_grid = np.asarray(self._emulator.Z_MODES, dtype=np.float64)
+            if z.size == 0 or z.min() < z_grid[0] or z.max() > z_grid[-1]:
+                raise LoggedError(
+                    self.log,
+                    f"{product} requested at z in [{z.min():.4g}, {z.max():.4g}]; "
+                    f"the emulator grid covers [{z_grid[0]:.4g}, {z_grid[-1]:.4g}].")
+            if product == 'sigma8_cb_z':
+                if self.cold_power != 'eisenstein_hu':
+                    raise LoggedError(self.log,
+                        "sigma8_cb_z requires extra_args cold_power: eisenstein_hu.")
+                self._need_cold_power = True
+            if product in self._sigma8_pools:
+                self._sigma8_pools[product].update(z)
+            else:
+                self._sigma8_pools[product] = Pool1D(z)
+
     def _cold_power_ratio(self, k, z, parameters, growth_rescaling=None):
         """Return the linear cold/total power ratio at the SAME neutrino mass.
 
@@ -836,6 +1215,18 @@ class emulmps(Theory):
                 ratio = self._cold_power_ratio(k_mpc, z_array, emul_params, growth_rescaling)
                 state[("Pk_grid", False, "delta_nonu", "delta_nonu")] = (
                     k_mpc, z_array, Pk_lin_mpc * ratio
+                )
+
+            # sigma8 products, only if some component requested them in
+            # must_provide: total matter from the linear grid stored above,
+            # cold matter from the delta_nonu grid.
+            for product, pool in self._sigma8_pools.items():
+                if product == 'sigma8_z':
+                    power = Pk_lin_mpc
+                else:
+                    power = state[("Pk_grid", False, "delta_nonu", "delta_nonu")][2]
+                state[product] = self._compute_sigma8_z(
+                    power, k_mpc, z_array, h=emul_params[2] / 100.0, z=pool.values
                 )
 
             if want_derived:
@@ -1283,6 +1674,78 @@ class emulmps(Theory):
         integrand = k_array**2 * Pk_z * W**2 / (2.0 * np.pi**2)
         log_k     = np.log(k_array)
         return np.sqrt(np.trapz(integrand * k_array, log_k))
+
+    def _compute_sigma8_z(self, Pk_2d, k_array, z_array, h, z):
+        """Return sigma8 of one linear field at the redshifts z, by FFTLog.
+
+        ln P is first evaluated at the requested z on the emulator k nodes
+        with the same bicubic spline get_Pk_interpolator uses (at the k
+        nodes it returns the node values; in z it is the cubic spline the
+        likelihoods see). Each z is then one row of the batched FFTLog of
+        _fftlog_tophat_sigma, evaluated at R = 8/h Mpc. The FFT kernel
+        depends only on the k grid, so it is built at the first call and
+        reused while the grid stays the same.
+
+        Arguments:
+          Pk_2d   = (nz, nk) linear power in Mpc^3 on (z_array, k_array)
+          k_array = emulator k grid in 1/Mpc, uniform in ln k
+          z_array = increasing emulator redshifts
+          h       = H0/100 of this evaluation
+          z       = redshifts where sigma8 is wanted (the Pool1D values)
+
+        Returns:
+          (len(z),) array of sigma8(z)
+
+        Raises:
+          ValueError for a non-positive h, a k grid not uniform in ln k, or
+          a non-positive variance
+        """
+        if not np.isfinite(h) or h <= 0:
+            raise ValueError("sigma8_z requires a finite positive H0/100.")
+        plan = self._fftlog_plan
+        if plan is None or not np.array_equal(plan['k'], k_array):
+            plan = _fftlog_tophat_plan(k_array)
+            self._fftlog_plan = plan
+        interpolator = PowerSpectrumInterpolator(
+            z_array, k_array, np.log(np.asarray(Pk_2d, dtype=np.float64)), logP=True,
+        )
+        log_power = interpolator.logP(np.asarray(z, dtype=np.float64), k_array, grid=True)
+        return _fftlog_tophat_sigma(
+            log_power, plan, radius=8.0 / h, workers=self._fft_workers
+        )
+
+    def _get_sigma8_product(self, product, z):
+        """Return a computed sigma8 product at z (a subset of the requested z)."""
+        pool = self._sigma8_pools.get(product)
+        if pool is None or product not in self.current_state:
+            raise LoggedError(
+                self.log,
+                f"{product} was not requested; ask for it in the requirements "
+                f"as {{'{product}': {{'z': [...]}}}}.")
+        try:
+            indices = pool.find_indices(z)
+        except ValueError:
+            raise LoggedError(
+                self.log,
+                f"{product} not computed for all z requested. Requested z are "
+                f"{z}, but computed ones are {pool.values}.")
+        return np.array(self.current_state[product], copy=True)[indices]
+
+    def get_sigma8_z(self, z):
+        """Return sigma8(z) of total matter (8 Mpc/h top hat, linear power).
+
+        The redshifts must be among those requested in must_provide, as for
+        CAMB's sigma8_z.
+        """
+        return self._get_sigma8_product('sigma8_z', z)
+
+    def get_sigma8_cb_z(self, z):
+        """Return sigma8(z) of cold dark matter + baryons (delta_nonu grid).
+
+        Needs extra_args cold_power: eisenstein_hu, the source of the cold
+        linear power. The redshifts must be among those requested.
+        """
+        return self._get_sigma8_product('sigma8_cb_z', z)
 
     def get_can_support_params(self):
         return ['Pk_grid', 'Pk_interpolator', 'sigma8']
