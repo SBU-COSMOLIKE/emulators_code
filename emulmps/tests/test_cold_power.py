@@ -4,15 +4,30 @@ Run with Cocoa's Python and ROOTDIR set. The network test uses the ordinary
 installed linear and Mead2020 files; it does not run CAMB or a survey.
 """
 
+import json
 import logging
 import os
 from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.integrate import simpson
+from scipy.special import spherical_jn
 
 from cobaya.log import LoggedError
-from emulmps.emulmps import PowerSpectrumInterpolator, emulmps
+from cobaya.model import get_model
+from emulmps.emulmps import PowerSpectrumInterpolator, _cold_velocity_power, emulmps
+
+
+def test_cold_velocity_from_scale_dependent_growth():
+    """For P_cb(k,a) = A(k) a^[2 f(k)], the velocity power is f(k)^2 P_cb."""
+    redshifts = np.array([0., 0.12, 0.36, 0.9, 1.1, 2., 4.])
+    scale_factor = 1. / (1. + redshifts[:, None])
+    amplitude = np.array([100., 250., 0.8])
+    growth_rate = np.array([0.44, 0.78, 1.03])
+    density = amplitude * scale_factor ** (2. * growth_rate)
+    velocity = _cold_velocity_power(redshifts=redshifts, cold_power=density)
+    np.testing.assert_allclose(velocity, density * growth_rate**2, rtol=9e-14)
 
 
 def test_ratio_limits_and_species():
@@ -39,10 +54,8 @@ def test_ratio_limits_and_species():
     np.testing.assert_array_equal(theory._cold_power_ratio(k, z, parameters), 1.0)
 
 
-def test_cobaya_cold_grid_and_revisited_cosmology():
-    """Requests, interpolation and A-to-B-to-A must preserve field identity."""
-    from cobaya.model import get_model
-
+def _cold_model_info():
+    """Configure the installed linear and nonlinear models at fixed neutrino mass."""
     root = Path(os.environ["ROOTDIR"])
     data = root / "external_modules/data/emultrf/emulmps"
     info = {
@@ -70,7 +83,12 @@ def test_cobaya_cold_grid_and_revisited_cosmology():
             },
         }},
     }
-    model = get_model(info)
+    return info
+
+
+def test_cobaya_cold_grid_and_revisited_cosmology():
+    """Requests, interpolation and A-to-B-to-A must preserve field identity."""
+    model = get_model(_cold_model_info())
     try:
         lcdm = {"omegam": 0.3, "w": -1.0, "wa": 0.0}
         cpl = dict(lcdm, w=-1.15, wa=0.4)
@@ -93,7 +111,7 @@ def test_cobaya_cold_grid_and_revisited_cosmology():
         # Adding a field invalidates the earlier total-only cached state.
         model.add_requirements({"Pk_interpolator": {
             "z": [0.0, 1.0], "k_max": 5.0, "nonlinear": False,
-            "vars_pairs": [["delta_nonu", "delta_nonu"]],
+            "vars_pairs": ("delta_nonu", "delta_nonu"),
         }})
         predictions = []
         for step, point in enumerate((lcdm, cpl, lcdm)):
@@ -132,8 +150,65 @@ def test_cobaya_cold_grid_and_revisited_cosmology():
             theory.get_Pk_interpolator(var_pair=("delta_nonu", "delta_nonu"), nonlinear=True)
         with pytest.raises(LoggedError, match="Unsupported matter fields"):
             theory.get_Pk_grid(var_pair=("delta_tot", "delta_nonu"))
+
+        # Requesting only the velocity rms must activate the cold density
+        # and velocity grids even if the previous cosmology was cached.
+        with pytest.raises(LoggedError, match="not computed"):
+            theory.get_Pk_grid(var_pair=("theta_cb", "theta_cb"))
+        probes = np.array([0.30, 0.92, 1.49])
+        model.add_requirements({"sigma8_theta_cb_z": {"z": probes}})
+        assert np.isfinite(model.logposterior(lcdm).loglike)
+        k, z, velocity = theory.get_Pk_grid(var_pair=("theta_cb", "theta_cb"))
+        interp = theory.get_Pk_interpolator(var_pair=("theta_cb", "theta_cb"))
+        np.testing.assert_allclose(interp.P(z, k), velocity, rtol=5e-14)
+        # Direct integration at R=8/h independently checks the velocity
+        # normalization, the field selected by the getter and its z order.
+        x = k * 8. / 0.69
+        window = 3. * spherical_jn(1, x) / x
+        integrand = k**3 * interp.P(probes, k) * window**2 / (2. * np.pi**2)
+        expected = np.sqrt(simpson(integrand, x=np.log(k), axis=1))
+        measured = theory.get_sigma8_theta_cb_z(probes[::-1])
+        np.testing.assert_allclose(measured, expected[::-1], rtol=2e-5)
+        with pytest.raises(LoggedError, match="linear velocity power only"):
+            theory.get_Pk_interpolator(var_pair=("theta_cb", "theta_cb"), nonlinear=True)
     finally:
         model.close()
+
+
+def test_velocity_products_at_dr1_points():
+    """Check the real network response and report its residual against CAMB.
+
+    The frozen f(k) probes span BAO scales at all six tracer redshifts.
+    The regression tolerance compares two evaluations of the same networks.
+    The independent CAMB transfer-function residual is reported separately.
+    """
+    record = json.loads(Path(__file__).with_name("dr1_velocity_reference.json").read_text())
+    redshifts = record["redshifts"]
+    pairs = [("delta_nonu", "delta_nonu"), ("theta_cb", "theta_cb")]
+    info = _cold_model_info()
+    for name, bounds in (("H0", (50, 90)), ("omegab", (0.03, 0.07)),
+                         ("ns", (0.8, 1.06)), ("As_1e9", (0.9, 3.6))):
+        info["params"][name] = {"prior": {"min": bounds[0], "max": bounds[1]}}
+    with get_model(info) as model:
+        model.add_requirements({
+            "Pk_interpolator": {"z": redshifts, "k_max": 1., "nonlinear": False,
+                                "vars_pairs": pairs},
+            "sigma8_theta_cb_z": {"z": redshifts},
+            "sigma8_cb_z": {"z": redshifts},
+        })
+        for row in record["points"]:
+            point = row["cosmology"]
+            assert np.isfinite(model.logposterior(point, cached=False).loglike)
+            theory = model.theory["emulmps"]
+            k_mpc = np.asarray(record["k_h_Mpc"]) * (point["H0"] / 100.)
+            density = theory.get_Pk_interpolator(var_pair=pairs[0]).P(redshifts, k_mpc)
+            velocity = theory.get_Pk_interpolator(var_pair=pairs[1]).P(redshifts, k_mpc)
+            growth = np.sqrt(velocity / density)
+            growth8 = theory.get_sigma8_theta_cb_z(redshifts) / theory.get_sigma8_cb_z(redshifts)
+            for key, actual in (("f", growth), ("f8", growth8)):
+                np.testing.assert_allclose(actual, row["emulator_" + key], rtol=1e-4)
+                residual = np.max(np.abs(actual / row["CAMB_" + key] - 1.))
+                print(f"{row['name']} {key}, maximum fractional residual {residual:.6g}")
 
 
 def test_ratio_against_saved_camb_fields():
@@ -202,6 +277,7 @@ def test_cpl_camb_linear_source_uses_camb_anchor():
     point = dict(As_1e9=2.1, ns=0.966, H0=69.0, omegab=0.048, omegam=0.3,
                  w0=-0.9, wa=0.2, omegabh2=0.0228, omegach2=0.1194)
     theory._need_cold_power = False
+    theory._need_cold_velocity = False
     assert theory.calculate({}, want_derived=False, **point)
     assert theory.camb_calls == [point]
 

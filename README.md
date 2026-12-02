@@ -90,7 +90,7 @@ calculation. The current DES Cluster and DES 3PCF comparison benchmarks
 use one massive species with total mass 0.06 eV, the fixed mass of the
 seven-input bundle. This option supplies **linear** cold power for flat
 LCDM and CPL with standard thermal neutrinos, N_eff=3.046 and T_CMB=2.7255 K.
-The supplied pair is the linear cold auto-spectrum only.
+The density auto-spectrum uses the pair `("delta_nonu", "delta_nonu")`.
 
 The approximation is
 
@@ -144,6 +144,26 @@ differences. This check covers the two selected CPL points.
 
 The cold grid is stored in the current Cobaya state. Requesting it clears
 older states; total and cold interpolation caches have distinct field keys.
+
+### Cold velocity divergence
+
+Redshift-space galaxy clustering depends on the peculiar velocity along the
+line of sight. Request the linear pair `("theta_cb", "theta_cb")` from
+`Pk_grid` or `Pk_interpolator` with the cold-power settings above. The
+velocity divergence is normalized as $\theta_{cb}=-\nabla\cdot
+\mathbf v_{cb}/(aH)$. In the subhorizon, pressureless growing-mode limit,
+the continuity equation gives $P_{\theta\theta}=f^2 P_{cb}$ with
+$f(k,z)=\tfrac12\,\partial\ln P_{cb}/\partial\ln a$. The provider
+differentiates the emulated linear cold power in time at fixed physical
+wavenumber. Both power fields have units of Mpc³ at k in Mpc⁻¹.
+
+Request `sigma8_theta_cb_z` and `sigma8_cb_z` at the desired redshifts to
+obtain the two root-mean-square fields in spheres of radius 8 Mpc/h.
+Their ratio weights the scale-dependent velocity growth over the sphere.
+The derivative can amplify small redshift-to-redshift power errors. The
+two-cosmology test prints fractional differences from the independent
+CAMB baryon and cold-dark-matter velocity combination used by DESI.
+
 Run the tests from this repository with Cocoa active:
 
 ```bash

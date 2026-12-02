@@ -135,6 +135,25 @@ except ImportError:
             f"Error: {e}"
         )
 
+def _cold_velocity_power(redshifts, cold_power):
+    """Return linear velocity-divergence auto power on the cold density grid.
+
+    For pressureless matter inside the horizon, the continuity equation
+    gives theta_cb = -div(v_cb)/(a H) = d delta_cb / d ln(a). For a growing
+    mode this gives P_theta = P_cb [d ln(P_cb) / (2 d ln(a))]^2.
+    Differentiate each k column of the linear cold field, including its
+    neutrino-dependent transfer ratio. Both spectra have units of Mpc^3.
+
+    redshifts = increasing redshift nodes of the emulator
+    cold_power = positive (nz, nk) array on those nodes
+    """
+    log_one_plus_z = np.log1p(redshifts)
+    log_cold = np.log(cold_power)
+    evolution = CubicSpline(log_one_plus_z, log_cold, axis=0)
+    growth_rate = -0.5 * evolution(log_one_plus_z, nu=1)
+    return np.square(growth_rate) * cold_power
+
+
 ########## Taken from cobaya/theories/cosmo/boltzmannbase.py ############
 class PowerSpectrumInterpolator(RectBivariateSpline):
     r"""
@@ -683,6 +702,10 @@ class emulmps(Theory):
     sigma8_z    : linear total-matter sigma8 at the requested z, by FFTLog on
                   the emulated linear P(k, z) (get_sigma8_z).
     sigma8_cb_z : the same for the cold field; needs cold_power (get_sigma8_cb_z).
+    sigma8_theta_cb_z : top-hat rms of the cold velocity divergence.
+        Uses the linear ('theta_cb', 'theta_cb') grid, inferred from the
+        redshift evolution of the emulated cold density. Its ratio to
+        sigma8_cb_z is the rms-weighted growth rate.
 
     Hybrid CAMB / emulator test mode
     --------------------------------
@@ -741,6 +764,7 @@ class emulmps(Theory):
         if self.cold_neutrino_species not in (1, 2, 3):
             raise LoggedError(self.log, "cold_neutrino_species must be 1, 2 or 3.")
         self._need_cold_power = False
+        self._need_cold_velocity = False
         # sigma8 products requested through must_provide: {product name: Pool1D
         # of redshifts}. Empty = nothing requested and nothing computed.
         # sigma8_z uses the total-matter grid, sigma8_cb_z the cold grid.
@@ -967,19 +991,27 @@ class emulmps(Theory):
         super().must_provide(**requirements)
         for product in ('Pk_grid', 'Pk_interpolator'):
             options = requirements.get(product) or {}
-            pairs = options.get('vars_pairs', [('delta_tot', 'delta_tot')])
-            if any(tuple(pair) == ('delta_nonu', 'delta_nonu') for pair in pairs):
+            pairs = options.get('vars_pairs') or [('delta_tot', 'delta_tot')]
+            # Cobaya accepts one field pair as well as a sequence of pairs.
+            if isinstance(pairs[0], str):
+                pairs = [pairs]
+            fields = set(map(tuple, pairs))
+            density = ('delta_nonu', 'delta_nonu') in fields
+            velocity = ('theta_cb', 'theta_cb') in fields
+            if density or velocity:
                 if self.cold_power != 'eisenstein_hu':
                     raise LoggedError(self.log,
-                        "delta_nonu requires extra_args cold_power: eisenstein_hu.")
+                        "Cold density and velocity require extra_args cold_power: eisenstein_hu.")
                 if not self._need_cold_power:
                     self.log.info("Linear delta_nonu uses the Eisenstein-Hu cold/total ratio.")
                 self._need_cold_power = True
+                if velocity:
+                    self._need_cold_velocity = True
 
         # sigma8 at the requested redshifts, the CAMB convention
         # {"sigma8_z": {"z": [...]}}. The redshifts of all requesters are
         # merged in one Pool1D (sorted, unique) per product, as CAMB does.
-        for product in ('sigma8_z', 'sigma8_cb_z'):
+        for product in ('sigma8_z', 'sigma8_cb_z', 'sigma8_theta_cb_z'):
             if product not in requirements:
                 continue
             options = requirements[product] or {}
@@ -987,16 +1019,21 @@ class emulmps(Theory):
                 raise LoggedError(self.log, f"{product} needs {{'z': [...]}}.")
             z = np.atleast_1d(np.asarray(options['z'], dtype=np.float64))
             z_grid = np.asarray(self._emulator.Z_MODES, dtype=np.float64)
-            if z.size == 0 or z.min() < z_grid[0] or z.max() > z_grid[-1]:
+            if z.ndim != 1 or not z.size or not np.all(np.isfinite(z)):
+                raise LoggedError(self.log,
+                    f"{product} needs a non-empty vector of finite redshifts.")
+            if z.min() < z_grid[0] or z.max() > z_grid[-1]:
                 raise LoggedError(
                     self.log,
                     f"{product} requested at z in [{z.min():.4g}, {z.max():.4g}]; "
                     f"the emulator grid covers [{z_grid[0]:.4g}, {z_grid[-1]:.4g}].")
-            if product == 'sigma8_cb_z':
+            if product in ('sigma8_cb_z', 'sigma8_theta_cb_z'):
                 if self.cold_power != 'eisenstein_hu':
                     raise LoggedError(self.log,
-                        "sigma8_cb_z requires extra_args cold_power: eisenstein_hu.")
+                        f"{product} requires extra_args cold_power: eisenstein_hu.")
                 self._need_cold_power = True
+                if product == 'sigma8_theta_cb_z':
+                    self._need_cold_velocity = True
             if product in self._sigma8_pools:
                 self._sigma8_pools[product].update(z)
             else:
@@ -1213,9 +1250,18 @@ class emulmps(Theory):
                         self.log.debug("Invalid CPL growth rescaling at params=%s.", params)
                         return False
                 ratio = self._cold_power_ratio(k_mpc, z_array, emul_params, growth_rescaling)
+                cold_power = Pk_lin_mpc * ratio
                 state[("Pk_grid", False, "delta_nonu", "delta_nonu")] = (
-                    k_mpc, z_array, Pk_lin_mpc * ratio
+                    k_mpc, z_array, cold_power
                 )
+                if self._need_cold_velocity:
+                    velocity = _cold_velocity_power(z_array, cold_power)
+                    if not np.all(np.isfinite(velocity) & (velocity > 0)):
+                        self.log.debug("Invalid cold velocity power at params=%s.", params)
+                        return False
+                    state[("Pk_grid", False, "theta_cb", "theta_cb")] = (
+                        k_mpc, z_array, velocity
+                    )
 
             # sigma8 products, only if some component requested them in
             # must_provide: total matter from the linear grid stored above,
@@ -1223,6 +1269,8 @@ class emulmps(Theory):
             for product, pool in self._sigma8_pools.items():
                 if product == 'sigma8_z':
                     power = Pk_lin_mpc
+                elif product == 'sigma8_theta_cb_z':
+                    power = velocity
                 else:
                     power = state[("Pk_grid", False, "delta_nonu", "delta_nonu")][2]
                 state[product] = self._compute_sigma8_z(
@@ -1552,10 +1600,13 @@ class emulmps(Theory):
         Returns P(k,z) in standard Cobaya units: k in 1/Mpc, Pk in Mpc^3.
         """
         var_pair = tuple(var_pair)
-        if var_pair not in (("delta_tot", "delta_tot"), ("delta_nonu", "delta_nonu")):
+        if var_pair not in (("delta_tot", "delta_tot"), ("delta_nonu", "delta_nonu"),
+                            ("theta_cb", "theta_cb")):
             raise LoggedError(self.log, f"Unsupported matter fields: {var_pair}")
         if var_pair == ("delta_nonu", "delta_nonu") and nonlinear:
             raise LoggedError(self.log, "Eisenstein-Hu supplies linear cold power only.")
+        if var_pair == ("theta_cb", "theta_cb") and nonlinear:
+            raise LoggedError(self.log, "theta_cb supplies linear velocity power only.")
 
         nl_available = self._nl_available()
         if nonlinear and not nl_available:
@@ -1588,19 +1639,6 @@ class emulmps(Theory):
     ) -> PowerSpectrumInterpolator:
         r"""Get a P(z,k) bicubic interpolation object."""
         var_pair = tuple(var_pair)
-        if var_pair not in (("delta_tot", "delta_tot"), ("delta_nonu", "delta_nonu")):
-            raise LoggedError(self.log, f"Unsupported matter fields: {var_pair}")
-        if var_pair == ("delta_nonu", "delta_nonu") and nonlinear:
-            raise LoggedError(self.log, "Eisenstein-Hu supplies linear cold power only.")
-
-        nl_available = self._nl_available()
-        if nonlinear and not nl_available:
-            raise LoggedError(
-                self.log,
-                "Nonlinear P(k) requested but no boost model is loaded "
-                "(set nl_model_file and nl_metadata_file in extra_args)."
-            )
-
         key = (
             ("Pk_interpolator", nonlinear, extrap_kmin, extrap_kmax) +
             tuple(sorted(var_pair))
@@ -1746,6 +1784,15 @@ class emulmps(Theory):
         linear power. The redshifts must be among those requested.
         """
         return self._get_sigma8_product('sigma8_cb_z', z)
+
+    def get_sigma8_theta_cb_z(self, z):
+        """Return dimensionless rms cold velocity divergence at requested z.
+
+        A sphere of radius 8 Mpc/h filters the theta_cb auto spectrum.
+        This integrates the scale-dependent growth rate squared inside
+        the variance. The result is conventionally written f sigma8_cb.
+        """
+        return self._get_sigma8_product('sigma8_theta_cb_z', z)
 
     def get_can_support_params(self):
         return ['Pk_grid', 'Pk_interpolator', 'sigma8']
